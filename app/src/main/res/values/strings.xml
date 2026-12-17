@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Home Back Recent</string>
+    <string name="accessibility_desc">Menampilkan bar gestur gaya iOS di bawah layar untuk Home, Back, dan Recent. Layanan ini hanya membaca nama aplikasi yang sedang dibuka (untuk daftar Recent) dan mengambil cuplikan layar untuk kartu Recent. Tidak ada data yang dikirim ke mana pun.</string>
+    <string name="need_permission">Aktifkan Aksesibilitas, Shizuku, atau Root dulu</string>
+</resources>

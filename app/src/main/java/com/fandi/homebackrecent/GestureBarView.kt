@@ -6,124 +6,160 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.view.HapticFeedbackConstants
+import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
-import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * Bar gestur gaya iOS.
- *  - Swipe ke atas            -> Home
- *  - Swipe ke atas lalu tahan -> Recent
- *  - Swipe ke kiri            -> Back
- *  - Swipe ke kanan           -> Aplikasi sebelumnya
+ * Home indicator gaya iOS. Hanya menggambar bar dan melaporkan sentuhan;
+ * keputusan gestur dibuat oleh OverlayController.
  */
 @SuppressLint("ViewConstructor")
-class GestureBarView(ctx: Context, private val listener: Listener) : View(ctx) {
+class GestureBarView(ctx: Context, private val l: Listener) : View(ctx) {
 
     interface Listener {
-        fun onHome()
-        fun onBack()
-        fun onPrevious()
-        fun onRecents()
+        fun onDown()
+        fun onMove(dx: Float, dy: Float)
+        fun onUp(dx: Float, dy: Float, vx: Float, vy: Float)
+        fun onCancel()
+        fun onLongPress()
+        fun onDoubleTap()
     }
 
     private val d = resources.displayMetrics.density
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        alpha = 235
-        setShadowLayer(3 * d, 0f, 0f, 0x99000000.toInt())
-    }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
-    private var offsetX = 0f
-    private var offsetY = 0f
+
+    var dark = false
+        set(v) {
+            if (field != v) {
+                field = v
+                invalidate()
+            }
+        }
+
+    /** Disembunyikan saat layar Recent tampil (bar digambar oleh layar Recent). */
+    var suspended = false
+        set(v) {
+            field = v
+            animate().alpha(if (v) 0f else 1f).setDuration(if (v) 60 else 180).start()
+        }
+
+    private var ox = 0f
+    private var oy = 0f
+    private var squash = 0f
+    private val oxS = Spring(0f, 700f, 0.55f, 0.2f) { ox = it; invalidate() }
+    private val oyS = Spring(0f, 700f, 0.55f, 0.2f) { oy = it; invalidate() }
+    private val sqS = Spring(0f, 700f, 0.6f, 0.2f) { squash = it; invalidate() }
+
     private var downX = 0f
     private var downY = 0f
-    private var anchorX = 0f
-    private var anchorY = 0f
-    private var triggered = false
-    private var holdPosted = false
+    private var moved = false
+    private var longFired = false
+    private var lastTapUp = 0L
+    private var vt: VelocityTracker? = null
+    private val slop = 8 * d
 
-    private val hold = Runnable {
-        holdPosted = false
-        if (!triggered) {
-            triggered = true
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            resetOffset()
-            listener.onRecents()
+    private val longRun = Runnable {
+        if (!moved) {
+            longFired = true
+            sqS.to(6 * d)
+            l.onLongPress()
         }
     }
 
-    init {
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
-    }
-
     override fun onDraw(c: Canvas) {
-        val barH = 5 * d
-        val padX = 24 * d
-        val bottom = height - 9 * d + offsetY
-        rect.set(padX + offsetX, bottom - barH, width - padX + offsetX, bottom)
-        c.drawRoundRect(rect, barH / 2, barH / 2, paint)
+        val thick = Prefs.pillThickness(context) * d
+        val alpha = (Prefs.pillOpacity(context) * 255 / 100).coerceIn(40, 255)
+        val main = if (dark) Color.BLACK else Color.WHITE
+        val contrast = if (dark) Color.WHITE else Color.BLACK
+        fill.color = main
+        fill.alpha = alpha
+        edge.color = contrast
+        edge.alpha = (alpha * 0.16f).toInt()
+
+        val padX = 24 * d - squash
+        val bottom = height - 8 * d + oy
+        rect.set(padX + ox, bottom - thick, width - padX + ox, bottom)
+        val r = thick / 2
+        // Garis tipis kontras supaya bar tetap terlihat di latar apa pun.
+        rect.inset(-0.8f * d, -0.8f * d)
+        c.drawRoundRect(rect, r + 0.8f * d, r + 0.8f * d, edge)
+        rect.inset(0.8f * d, 0.8f * d)
+        c.drawRoundRect(rect, r, r, fill)
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (suspended && e.actionMasked == MotionEvent.ACTION_DOWN) return false
+        if (vt == null) vt = VelocityTracker.obtain()
+        vt?.addMovement(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downX = e.rawX; downY = e.rawY
-                anchorX = downX; anchorY = downY
-                triggered = false
+                downX = e.rawX
+                downY = e.rawY
+                moved = false
+                longFired = false
+                oxS.stop(); oyS.stop()
+                sqS.to(-3 * d)
+                postDelayed(longRun, 420)
+                l.onDown()
             }
 
             MotionEvent.ACTION_MOVE -> {
                 val dx = e.rawX - downX
                 val dy = e.rawY - downY
-                if (!triggered) {
-                    offsetY = (dy * 0.25f).coerceIn(-14 * d, 0f)
-                    offsetX = (dx * 0.15f).coerceIn(-20 * d, 20 * d)
-                    invalidate()
+                if (!moved && hypot(dx, dy) > slop) {
+                    moved = true
+                    removeCallbacks(longRun)
                 }
-                if (!triggered && -dy > 70 * d && abs(dy) > abs(dx)) {
-                    val moved = hypot(e.rawX - anchorX, e.rawY - anchorY)
-                    if (!holdPosted || moved > 12 * d) {
-                        anchorX = e.rawX; anchorY = e.rawY
-                        removeCallbacks(hold)
-                        postDelayed(hold, 180)
-                        holdPosted = true
-                    }
-                } else if (holdPosted) {
-                    removeCallbacks(hold)
-                    holdPosted = false
-                }
+                if (longFired) return true
+                oxS.set((dx * 0.1f).coerceIn(-16 * d, 16 * d))
+                oyS.set((dy * 0.08f).coerceIn(-8 * d, 3 * d))
+                if (moved) l.onMove(dx, dy)
             }
 
             MotionEvent.ACTION_UP -> {
-                removeCallbacks(hold)
-                holdPosted = false
-                resetOffset()
-                if (triggered) return true
+                removeCallbacks(longRun)
+                vt?.computeCurrentVelocity(1000)
+                val vx = vt?.xVelocity ?: 0f
+                val vy = vt?.yVelocity ?: 0f
+                release()
                 val dx = e.rawX - downX
                 val dy = e.rawY - downY
                 when {
-                    -dy > 28 * d && -dy >= abs(dx) -> listener.onHome()
-                    abs(dx) > 40 * d && abs(dx) > abs(dy) ->
-                        if (dx < 0) listener.onBack() else listener.onPrevious()
+                    longFired -> l.onCancel()
+                    !moved -> {
+                        val now = SystemClock.uptimeMillis()
+                        l.onCancel()
+                        if (now - lastTapUp < 300) {
+                            lastTapUp = 0
+                            l.onDoubleTap()
+                        } else {
+                            lastTapUp = now
+                        }
+                    }
+                    else -> l.onUp(dx, dy, vx, vy)
                 }
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                removeCallbacks(hold)
-                holdPosted = false
-                resetOffset()
+                removeCallbacks(longRun)
+                release()
+                l.onCancel()
             }
         }
         return true
     }
 
-    private fun resetOffset() {
-        offsetX = 0f
-        offsetY = 0f
-        invalidate()
+    private fun release() {
+        vt?.recycle()
+        vt = null
+        oxS.to(0f)
+        oyS.to(0f)
+        sqS.to(0f)
     }
 }

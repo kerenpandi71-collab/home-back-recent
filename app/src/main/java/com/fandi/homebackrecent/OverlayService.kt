@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Handler
@@ -16,7 +17,7 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 
-/** Menjalankan bar tanpa Aksesibilitas (cocok untuk mode root / Shizuku). */
+/** Menjalankan bar tanpa Aksesibilitas (mode root / Shizuku). */
 class OverlayService : Service() {
 
     companion object {
@@ -32,7 +33,7 @@ class OverlayService : Service() {
     private val poll = object : Runnable {
         override fun run() {
             Shell.async { RecentTracker.pollForeground(this@OverlayService) }
-            handler.postDelayed(this, 1000)
+            handler.postDelayed(this, 700)
         }
     }
 
@@ -49,8 +50,12 @@ class OverlayService : Service() {
         RecentTracker.init(this)
         controller = OverlayController(
             this,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        ) { forRecents, done -> captureWithShell(forRecents, done) }.also { it.showPill() }
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            object : OverlayController.Capturer {
+                override val fast: Boolean get() = false
+                override fun capture(done: (Bitmap?) -> Unit) = captureWithShell(done)
+            }
+        ).also { it.showPill() }
         handler.post(poll)
     }
 
@@ -75,7 +80,7 @@ class OverlayService : Service() {
         val n: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Home Back Recent aktif")
-            .setContentText("Bar gestur berjalan (mode root/Shizuku)")
+            .setContentText("Bar gestur berjalan (mode Root/Shizuku)")
             .setOngoing(true)
             .setContentIntent(pi)
             .build()
@@ -83,33 +88,28 @@ class OverlayService : Service() {
         ServiceCompat.startForeground(this, 1, n, type)
     }
 
-    /** Cuplikan lewat `screencap` dengan root/Shizuku, hanya saat membuka Recent. */
-    private fun captureWithShell(forRecents: Boolean, done: () -> Unit) {
-        val pkg = RecentTracker.current
+    /** Cuplikan lewat `screencap` (lebih lambat dari Aksesibilitas). */
+    private fun captureWithShell(done: (Bitmap?) -> Unit) {
         val b = Actions.privileged(this) ?: Actions.anyPrivileged()
-        if (!forRecents || pkg == null || b == null) {
-            done()
+        if (b == null) {
+            done(null)
             return
         }
         var finished = false
-        val finish = {
+        val finish = { bmp: Bitmap? ->
             if (!finished) {
                 finished = true
-                done()
+                done(bmp)
             }
         }
-        handler.postDelayed({ finish() }, 900)
+        handler.postDelayed({ finish(null) }, 1200)
         Shell.async {
             val bytes = Shell.exec(b, "screencap -p")
-            val opts = BitmapFactory.Options().apply { inSampleSize = 3 }
+            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
             val bmp = bytes?.takeIf { it.isNotEmpty() }?.let {
                 BitmapFactory.decodeByteArray(it, 0, it.size, opts)
             }
-            handler.post {
-                // Abaikan jika sudah lewat batas waktu (bisa jadi menangkap layar Recent).
-                if (!finished && bmp != null) RecentTracker.putSnapshot(pkg, bmp)
-                finish()
-            }
+            handler.post { finish(bmp) }
         }
     }
 }

@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -21,18 +22,22 @@ class HbrAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var controller: OverlayController? = null
+    private var lastShotAt = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         RecentTracker.init(this)
-        // Bar dari mode tanpa Aksesibilitas tidak perlu lagi.
         stopService(Intent(this, OverlayService::class.java))
         OverlayController.active?.destroy()
         controller = OverlayController(
             this,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-        ) { _, done -> captureCurrent(done) }.also { it.showPill() }
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            object : OverlayController.Capturer {
+                override val fast: Boolean get() = Build.VERSION.SDK_INT >= 30
+                override fun capture(done: (Bitmap?) -> Unit) = captureScreen(done)
+            }
+        ).also { it.showPill() }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -60,48 +65,51 @@ class HbrAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** Ambil cuplikan aplikasi saat ini (Android 11+), batas waktu 300 ms. */
-    private fun captureCurrent(done: () -> Unit) {
-        val pkg = RecentTracker.current
-        if (pkg == null || Build.VERSION.SDK_INT < 30) {
-            done()
+    /** Cuplikan layar lewat Aksesibilitas (Android 11+). Hasilnya bitmap HARDWARE, tanpa salin memori. */
+    private fun captureScreen(done: (Bitmap?) -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) {
+            done(null)
             return
         }
+        // Android membatasi takeScreenshot ~3x per detik
+        val wait = 340 - (SystemClock.uptimeMillis() - lastShotAt)
+        if (wait > 0) {
+            handler.postDelayed({ captureScreen(done) }, wait)
+            return
+        }
+        lastShotAt = SystemClock.uptimeMillis()
         var finished = false
-        val finish = {
+        val finish = { b: Bitmap? ->
             if (!finished) {
                 finished = true
-                done()
+                done(b)
             }
         }
-        handler.postDelayed({ finish() }, 300)
+        handler.postDelayed({ finish(null) }, 600)
         try {
-            screenshot(pkg) { finish() }
+            screenshot(finish)
         } catch (t: Throwable) {
-            finish()
+            finish(null)
         }
     }
 
     @RequiresApi(30)
-    private fun screenshot(pkg: String, after: () -> Unit) {
+    private fun screenshot(done: (Bitmap?) -> Unit) {
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(result: ScreenshotResult) {
                 val hb = result.hardwareBuffer
-                try {
-                    val hw: Bitmap? = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
-                    if (hw != null) {
-                        RecentTracker.putSnapshot(pkg, RecentTracker.downscale(hw))
-                        hw.recycle()
-                    }
+                val bmp = try {
+                    Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
                 } catch (_: Throwable) {
+                    null
                 } finally {
                     hb.close()
                 }
-                after()
+                done(bmp)
             }
 
             override fun onFailure(errorCode: Int) {
-                after()
+                done(null)
             }
         })
     }
